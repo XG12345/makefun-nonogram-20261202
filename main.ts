@@ -1,7 +1,13 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-function solve(width, height, clues, budget, seed, weighted) {
+function solve(width, height, clues, budget, seed, weighted, sweeps = 0, mode) {
+  const frontier = mode === 'frontier';
+  const [oddsLimit, decay, initialPasses, laterPasses] = {
+    belief: [20, 0, 28, 5],
+    tempered: [20, 0.4, 28, 5],
+    frontier: [12, 0.55, 40, 6],
+  }[mode] ?? [5, 0, 3, 3];
   const size = width * height;
   const lineCount = width + height;
   const board = new Int8Array(size);
@@ -59,7 +65,7 @@ function solve(width, height, clues, budget, seed, weighted) {
     for (let p = 0; p < n; p++) {
       const value = board[cells[p]] || 0;
       const belief = incoming[cells[p]] || 0.5;
-      odds[p + 1] = odds[p] * (weighted && !value ? Math.max(0.2, Math.min(5, belief / (1 - belief))) : 1);
+      odds[p + 1] = odds[p] * (weighted && !value ? Math.max(1 / oddsLimit, Math.min(oddsLimit, belief / (1 - belief))) : 1);
       full[p + 1] = full[p] + (value === 1);
       empty[p + 1] = empty[p] + (value === -1);
     }
@@ -121,18 +127,18 @@ function solve(width, height, clues, budget, seed, weighted) {
         // Remove the incoming weight to send only this line's evidence back.
         const on = Math.max(0, Math.min(total, filled));
         const off = (total - on) * (odds[p + 1] / odds[p]);
-        probabilities[cell] = Math.max(1e-9, Math.min(1 - 1e-9, on / (on + off)));
+        const estimate = Math.max(1e-9, Math.min(1 - 1e-9, on / (on + off)));
+        probabilities[cell] = decay ? decay * (probabilities[cell] || 0.5) + (frontier ? 0.45 : 0.6) * estimate : estimate;
       }
     }
     return true;
   }
 
   function propagate() {
-    for (let q = 0; q < queue.length; q++) {
-      const i = queue[q];
+    for (const i of queue) {
       pending[i] = 0;
       if (!line(i)) {
-        for (let j = q + 1; j < queue.length; j++) pending[queue[j]] = 0;
+        pending.fill(0);
         queue.length = 0;
         return false;
       }
@@ -150,8 +156,17 @@ function solve(width, height, clues, budget, seed, weighted) {
     }
   }
 
+  // Refresh estimates across perpendicular lines at fixed search-node intervals.
+  let decisions = 0;
   function search() {
     if (!propagate()) return false;
+    if (sweeps && decisions++ % sweeps === 0) {
+      const passes = decisions === 1 ? initialPasses : laterPasses;
+      for (let pass = 0; pass < passes; pass++) {
+        for (let i = 0; i < lineCount; i++) enqueue(i);
+        if (!propagate()) return false;
+      }
+    }
     if (trail.length === size) return true;
     budget.left -= size;
     if (budget.left < 0) return false;
@@ -164,7 +179,15 @@ function solve(width, height, clues, budget, seed, weighted) {
       const b = cols[cell];
       const on = a * b;
       const off = (1 - a) * (1 - b);
-      const weight = Math.max(on, off) + (seed ? ((Math.imul(cell + 1, seed) >>> 0) / 2 ** 32) * 0.08 : 0);
+      const confidence = mode === 'raw' ? Math.max(on, off) : Math.abs(on - off) / (on + off);
+      const perturbation = seed ? ((Math.imul(cell + 1, seed) >>> 0) / 2 ** 32) * 0.08 : 0;
+      let weight = confidence + perturbation;
+      if (frontier) {
+        const x = cell % width;
+        const neighbors = Number(x === 0 || !!board[cell - 1]) + Number(x + 1 === width || !!board[cell + 1])
+          + Number(cell < width || !!board[cell - width]) + Number(cell >= size - width || !!board[cell + width]);
+        weight += neighbors * 0.007;
+      }
       if (weight > priority) {
         best = cell;
         priority = weight;
@@ -180,7 +203,7 @@ function solve(width, height, clues, budget, seed, weighted) {
     return search();
   }
 
-  for (let i = 0; i < lineCount; i++) enqueue(i);
+  for (let i = 0; i < lineCount; i++) enqueue(mode === 'reverse' ? lineCount - 1 - i : i);
   return search() ? board : null;
 }
 
@@ -194,21 +217,38 @@ const puzzles = readdirSync(input).sort().map(id => {
 });
 
 // Try the full set cheaply before spending more work on unresolved puzzles.
-for (const [limit, seed, weighted] of [[2_000_000, 0, false], [24_000_000, 0, true], [25_000_000, 0, false], [25_000_000, 0x9e3779b9, true]]) {
+let retryBudget = 300_000_000;
+for (const [millions, seed, sweeps, mode] of [
+  [2, 0, 0, 'unweighted'],
+  [18, 0, 16],
+  [18, 0x9e3779b9],
+  [18, 0x85ebca6b, 16],
+  [24, 0, 8, 'belief'],
+  [18, 0x27d4eb2f, 16, 'belief'],
+  [24, 0, 8, 'tempered'],
+  [18, 0x27d4eb2f, 16, 'tempered'],
+  // Retry unresolved puzzles with different traversal or branching order.
+  [16, 0, 8, 'reverse'],
+  [16, 0xc2b2ae35, 16, 'reverse'],
+  [16, 0x9e3779b9, 16, 'raw'],
+  [32, 0, 12, 'frontier'],
+  [28, 0x165667b1, 12, 'frontier'],
+]) {
   for (const puzzle of puzzles) {
-    if (!puzzle.board) {
-      const { width, height, clues } = puzzle;
-      puzzle.board = solve(width, height, clues, { left: limit }, seed, weighted);
-    }
+    if (puzzle.board) continue;
+    const limit = millions * 1e6;
+    const { width, height, clues } = puzzle;
+    const shared = mode && mode !== 'unweighted';
+    const allowance = shared ? Math.min(limit, retryBudget) : limit;
+    if (allowance <= 0) continue;
+    const budget = { left: allowance };
+    puzzle.board = solve(width, height, clues, budget, seed, mode !== 'unweighted', sweeps, mode);
+    if (shared) retryBudget -= allowance - Math.max(0, budget.left);
   }
 }
 for (const { id, width, height, board } of puzzles) {
-  const grid = [];
-  for (let y = 0; y < height; y++) {
-    let row = '';
-    for (let x = 0; x < width; x++) row += board?.[y * width + x] === 1 ? '#' : '.';
-    grid.push(row);
-  }
+  const grid = Array.from({ length: height }, (_, y) =>
+    Array.from({ length: width }, (_, x) => board?.[y * width + x] === 1 ? '#' : '.').join(''));
   mkdirSync(join(output, id), { recursive: true });
   writeFileSync(join(output, id, 'solution.txt'), grid.join('\n') + '\n');
 }
